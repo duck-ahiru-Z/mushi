@@ -1,85 +1,442 @@
 "use client";
-import { useState } from "react";
-import { migrateLocalDataToFirebase } from "@/lib/firebase/firestore";
+import { useState, useEffect, useRef, useMemo } from "react";
+import { Room, Trap } from "@/types/trap";
+import { saveTrapData, fetchTraps } from "@/lib/firebase/firestore";
 
-export default function RegisterPage() {
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [isLoggedIn, setIsLoggedIn] = useState(false);
+type ExtendedRoom = Room & {
+  floor: number;
+};
 
-  const handleRegister = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!email || !password) {
-      alert("メールアドレスとパスワードを入力してください");
-      return;
-    }
+// 💡 初期表示用のデフォルト部屋データ（1階に配置）
+const DEFAULT_ROOMS: ExtendedRoom[] = [
+  { id: "room-1", name: "キッチン", type: "kitchen", x: 10, y: 10, w: 35, h: 40, floor: 1 },
+  { id: "room-2", name: "リビング", type: "living", x: 50, y: 10, w: 40, h: 60, floor: 1 },
+];
 
-    // ハッカソン版ショートカットロジック：
-    // 本来は Firebase Auth を叩きますが、今回は登録成功のモックとして動作させ、
-    // 同時にLocalStorageのデータをFirebaseへ移行する関数を呼び出します。
-    const mockUid = "mock-user-12345";
-    await migrateLocalDataToFirebase(mockUid);
-    
-    setIsLoggedIn(true);
-    alert("アカウントの作成・データの同期が完了しました！これで複数端末から間取りを確認できます。");
+const generateId = (prefix: string) => {
+  return `${prefix}-${Math.random().toString(36).substring(2, 9)}-${Date.now()}`;
+};
+
+export default function MapPage() {
+  const [mode, setMode] = useState<"place" | "edit">("place");
+  const containerRef = useRef<HTMLDivElement>(null);
+  const [isInitialized, setIsInitialized] = useState(false);
+
+  const [floors, setFloors] = useState<number[]>([1, 2]);
+  const [currentFloor, setCurrentFloor] = useState<number>(1);
+  const [houseSize, setHouseSize] = useState({ width: 600, height: 600 });
+
+  const [dragging, setDragging] = useState<{
+    id: string;
+    startX: number;
+    startY: number;
+    roomX: number;
+    roomY: number;
+    w: number;
+    h: number;
+  } | null>(null);
+
+  const [rooms, setRooms] = useState<ExtendedRoom[]>([]);
+  const [traps, setTraps] = useState<Trap[]>([]);
+  const [trapName, setTrapName] = useState<string>("ゴキブリホイホイ");
+  const [placedLocation, setPlacedLocation] = useState<string>("");
+
+  const [newRoomName, setNewRoomName] = useState("");
+  const [newRoomType, setNewRoomType] = useState("living");
+
+  const getFloorName = (floor: number) => {
+    return floor > 0 ? `${floor}F` : `B${Math.abs(floor)}F`;
   };
 
+  // ⏳ ページロード時にデータを復元
+  useEffect(() => {
+    const initializeData = async () => {
+      const savedRooms = localStorage.getItem("map_rooms_data");
+      const savedFloors = localStorage.getItem("map_floors_data");
+      const savedHouseSize = localStorage.getItem("map_house_size_data");
+
+      if (savedRooms) {
+        try {
+          const parsedRooms = JSON.parse(savedRooms);
+          if (Array.isArray(parsedRooms) && parsedRooms.length > 0) {
+            // 💡 【超重要】古いデータ（floorプロパティがない部屋）があれば、自動で1階(floor: 1)を設定して救済する
+            const validatedRooms = parsedRooms.map((room: any) => ({
+              ...room,
+              floor: typeof room.floor === "number" ? room.floor : 1,
+            }));
+            setRooms(validatedRooms);
+          } else {
+            setRooms(DEFAULT_ROOMS);
+          }
+        } catch (e) {
+          setRooms(DEFAULT_ROOMS);
+        }
+      } else {
+        setRooms(DEFAULT_ROOMS);
+      }
+
+      if (savedFloors) setFloors(JSON.parse(savedFloors));
+      if (savedHouseSize) setHouseSize(JSON.parse(savedHouseSize));
+
+      try {
+        const data = await fetchTraps(null);
+        setTraps(data);
+      } catch (error) {
+        console.error("データ取得失敗:", error);
+      }
+
+      setIsInitialized(true);
+    };
+
+    initializeData();
+  }, []);
+
+  // 💾 自動保存
+  useEffect(() => {
+    if (isInitialized) {
+      localStorage.setItem("map_rooms_data", JSON.stringify(rooms));
+      localStorage.setItem("map_floors_data", JSON.stringify(floors));
+      localStorage.setItem("map_house_size_data", JSON.stringify(houseSize));
+    }
+  }, [rooms, floors, houseSize, isInitialized]);
+
+  // 現在の階層の部屋をフィルタリング
+  const currentFloorRooms = useMemo(() => {
+    return rooms.filter((r) => r.floor === currentFloor);
+  }, [rooms, currentFloor]);
+
+  const handleAddUpperFloor = () => {
+    const upperFloors = floors.filter(f => f > 0);
+    const nextFloor = upperFloors.length > 0 ? Math.max(...upperFloors) + 1 : 1;
+    setFloors([...floors, nextFloor]);
+    setCurrentFloor(nextFloor);
+  };
+
+  const handleAddLowerFloor = () => {
+    const lowerFloors = floors.filter(f => f < 0);
+    const nextFloor = lowerFloors.length > 0 ? Math.min(...lowerFloors) - 1 : -1;
+    setFloors([...floors, nextFloor]);
+    setCurrentFloor(nextFloor);
+  };
+
+  const handleDeleteCurrentFloor = () => {
+    if (floors.length <= 1) {
+      alert("これ以上階層を削除することはできません。");
+      return;
+    }
+    const floorName = getFloorName(currentFloor);
+    const isConfirmed = confirm(`本当に ${floorName} を削除しますか？\n※この階にある部屋とグッズも削除されます。`);
+    if (!isConfirmed) return;
+
+    const targetRoomIds = rooms.filter(r => r.floor === currentFloor).map(r => r.id);
+    setFloors(floors.filter(f => f !== currentFloor));
+    setRooms(rooms.filter(r => r.floor !== currentFloor));
+    setTraps(traps.filter(t => !targetRoomIds.includes(t.roomId || "")));
+
+    const remainingFloors = floors.filter(f => f !== currentFloor);
+    setCurrentFloor(remainingFloors[0]);
+  };
+
+  const handleAddRoom = () => {
+    if (!newRoomName.trim()) return;
+    const room: ExtendedRoom = {
+      id: generateId("room"),
+      name: newRoomName,
+      type: newRoomType,
+      x: 30, y: 30, w: 30, h: 30,
+      floor: currentFloor,
+    };
+    setRooms([...rooms, room]);
+    setNewRoomName("");
+  };
+
+  const handleDeleteRoom = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setRooms(rooms.filter((r) => r.id !== id));
+    setTraps(traps.filter((t) => t.roomId !== id));
+  };
+
+  const handleUpdateRoom = (id: string, field: keyof ExtendedRoom, value: number | string) => {
+    setRooms(rooms.map((r) => (r.id === id ? { ...r, [field]: value } : r)) as ExtendedRoom[]);
+  };
+
+  const handlePointerDown = (room: ExtendedRoom, e: React.PointerEvent<HTMLDivElement>) => {
+    if (mode !== "edit") return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging({
+      id: room.id,
+      startX: e.clientX, startY: e.clientY,
+      roomX: room.x, roomY: room.y,
+      w: room.w, h: room.h,
+    });
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragging || !containerRef.current) return;
+    if (dragging.id !== e.currentTarget.dataset.roomId) return;
+
+    const container = containerRef.current;
+    const rect = container.getBoundingClientRect();
+    const deltaXPercent = ((e.clientX - dragging.startX) / rect.width) * 100;
+    const deltaYPercent = ((e.clientY - dragging.startY) / rect.height) * 100;
+
+    let newX = Math.round(dragging.roomX + deltaXPercent);
+    let newY = Math.round(dragging.roomY + deltaYPercent);
+    newX = Math.max(0, Math.min(100 - dragging.w, newX));
+    newY = Math.max(0, Math.min(100 - dragging.h, newY));
+
+    setRooms((prev) => prev.map((r) => (r.id === dragging.id ? { ...r, x: newX, y: newY } : r)));
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    e.currentTarget.releasePointerCapture(e.pointerId);
+    setDragging(null);
+  };
+
+  const handleRoomClick = async (room: ExtendedRoom, e: React.MouseEvent<HTMLDivElement>) => {
+    if (mode !== "place") return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const clickX = (e.clientX - rect.left) / rect.width;
+    const clickY = (e.clientY - rect.top) / rect.height;
+
+    let months = 3;
+    if (trapName === "ブラックキャップ") months = 6;
+    if (trapName === "ダニよけシート") months = 2;
+
+    const expDate = new Date();
+    expDate.setMonth(expDate.getMonth() + months);
+
+    const newTrap: Trap = {
+      id: generateId("trap"),
+      userId: null,
+      name: trapName,
+      placedLocation: placedLocation || `${room.name}の隅`,
+      roomId: room.id,
+      x: clickX, y: clickY,
+      placedDate: new Date().toISOString().split("T")[0],
+      expirationDate: expDate.toISOString().split("T")[0],
+      isActive: true,
+    };
+
+    setTraps((prev) => [...prev, newTrap]);
+    try {
+      await saveTrapData(newTrap, null);
+      alert(`${room.name}に「${trapName}」を配置しました！`);
+      setPlacedLocation("");
+    } catch (error) {
+      alert("データの保存に失敗しました。");
+      setTraps((prev) => prev.filter((t) => t.id !== newTrap.id));
+    }
+  };
+
+  if (!isInitialized) {
+    return <div className="p-4 text-slate-500 text-sm">データを読み込み中...</div>;
+  }
+
   return (
-    <div className="p-4 flex flex-col min-h-screen bg-slate-50">
-      <h1 className="text-xl font-bold border-b pb-2 mb-4 text-slate-800">👤 アカウント設定</h1>
+    <div className="p-4 flex flex-col min-h-screen bg-slate-50 text-slate-800">
+      <h1 className="text-xl font-bold border-b pb-2 mb-4">🏡 マイ間取り・グッズ配置</h1>
 
-      {!isLoggedIn ? (
-        <div className="flex flex-col gap-5 flex-1">
-          {/* 現在のステータス案内 */}
-          <div className="bg-teal-50 border border-teal-200 p-4 rounded-xl shadow-sm text-xs text-teal-950 leading-relaxed">
-            <p className="font-bold mb-1">🟢 現在：ゲストモードで利用中</p>
-            登録したグッズ情報や間取りピンは、このスマホ（ブラウザ）だけに安全に保存されています。アカウント登録をすると、<strong>家族のスマホと間取りをリアルタイムに共有</strong>できるようになります。
-          </div>
+      {/* モード切り替えタブ */}
+      <div className="flex gap-2 mb-4">
+        <button
+          onClick={() => setMode("place")}
+          className={`flex-1 py-2 rounded-lg text-sm font-bold border transition ${
+            mode === "place" ? "bg-teal-600 text-white border-teal-600" : "bg-white text-slate-600 border-slate-200"
+          }`}
+        >
+          📍 グッズを配置する
+        </button>
+        <button
+          onClick={() => setMode("edit")}
+          className={`flex-1 py-2 rounded-lg text-sm font-bold border transition ${
+            mode === "edit" ? "bg-indigo-600 text-white border-indigo-600" : "bg-white text-slate-600 border-slate-200"
+          }`}
+        >
+          🛠️ 間取りを編集する
+        </button>
+      </div>
 
-          {/* 登録フォーム */}
-          <form onSubmit={handleRegister} className="bg-white p-5 rounded-2xl shadow-sm border border-slate-100 flex flex-col gap-4">
-            <h2 className="text-sm font-bold text-slate-700">家族共有アカウントを作成</h2>
-            
-            <div className="flex flex-col gap-1">
-              <label className="text-[11px] font-bold text-slate-400">メールアドレス</label>
-              <input 
-                type="email" 
-                placeholder="example@mail.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full p-2.5 border rounded-xl text-sm bg-slate-50"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label className="text-[11px] font-bold text-slate-400">パスワード（6文字以上）</label>
-              <input 
-                type="password" 
-                placeholder="••••••"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full p-2.5 border rounded-xl text-sm bg-slate-50"
-              />
-            </div>
-
-            <button 
-              type="submit"
-              className="mt-2 w-full bg-teal-600 hover:bg-teal-700 text-white font-bold py-3 px-4 rounded-xl shadow-md text-xs transition duration-300"
+      {/* コントロールパネル */}
+      {mode === "place" ? (
+        <div className="bg-white p-4 rounded-xl shadow-sm mb-6 border border-slate-100">
+          <h2 className="text-sm font-bold text-slate-500 mb-3">🛠️ 配置するグッズを選択</h2>
+          <div className="flex flex-col gap-3">
+            <select
+              value={trapName}
+              onChange={(e) => setTrapName(e.target.value)}
+              className="w-full p-2 border rounded-lg bg-slate-50 text-sm"
             >
-              アカウントを作成してデータを同期する
-            </button>
-          </form>
+              <option value="ゴキブリホイホイ">ゴキブリホイホイ (期限3ヶ月)</option>
+              <option value="ブラックキャップ">ブラックキャップ (期限6ヶ月)</option>
+              <option value="ダニよけシート">ダニよけシート (期限2ヶ月)</option>
+            </select>
+            <input
+              type="text"
+              placeholder="詳しい場所メモ (例: 冷蔵庫の裏)"
+              value={placedLocation}
+              onChange={(e) => setPlacedLocation(e.target.value)}
+              className="w-full p-2 border rounded-lg text-sm bg-slate-50"
+            />
+            <p className="text-xs text-slate-400">※下の間取りの、置きたい場所を直接タップして配置します。</p>
+          </div>
         </div>
       ) : (
-        <div className="bg-white p-8 rounded-2xl shadow-sm border border-slate-100 text-center flex flex-col items-center justify-center gap-3 flex-1">
-          <span className="text-4xl">✨</span>
-          <h2 className="text-base font-bold text-slate-800">家族共有モード有効中</h2>
-          <p className="text-xs text-slate-400">ログイン中のアカウント: {email}</p>
-          <div className="text-xs text-slate-600 bg-emerald-50 text-emerald-800 px-4 py-2 rounded-full font-medium border border-emerald-100 mt-2">
-            同期ステータス：正常（クラウド保存中）
+        <div className="bg-white p-4 rounded-xl shadow-sm mb-6 border border-slate-100 space-y-4">
+          <div>
+            <h2 className="text-sm font-bold text-slate-500 mb-2">📐 家全体の大きさ（長さ・px単位）</h2>
+            <div className="flex items-center gap-4 text-xs bg-slate-50 p-2 rounded-lg w-fit">
+              <label className="flex items-center gap-1">
+                横幅:
+                <input 
+                  type="number" min="200" step="50"
+                  value={houseSize.width} 
+                  onChange={(e) => setHouseSize({ ...houseSize, width: Math.max(200, Number(e.target.value)) })} 
+                  className="w-16 p-1 border rounded bg-white text-center font-mono" 
+                /> px
+              </label>
+              <label className="flex items-center gap-1">
+                高さ:
+                <input 
+                  type="number" min="200" step="50"
+                  value={houseSize.height} 
+                  onChange={(e) => setHouseSize({ ...houseSize, height: Math.max(200, Number(e.target.value)) })} 
+                  className="w-16 p-1 border rounded bg-white text-center font-mono" 
+                /> px
+              </label>
+            </div>
+          </div>
+
+          <hr className="border-slate-100" />
+
+          {/* 新しい部屋を追加 */}
+          <div>
+            <h2 className="text-sm font-bold text-slate-500 mb-2">➕ {getFloorName(currentFloor)} に新しい部屋を追加</h2>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                placeholder="部屋名 (例: 寝室)"
+                value={newRoomName}
+                onChange={(e) => setNewRoomName(e.target.value)}
+                className="flex-1 p-2 border rounded-lg text-sm bg-slate-50"
+              />
+              <button onClick={handleAddRoom} className="px-4 bg-indigo-600 text-white rounded-lg text-sm font-bold">
+                追加
+              </button>
+            </div>
+          </div>
+
+          {/* 部屋の微調整 */}
+          <div>
+            <h2 className="text-sm font-bold text-slate-500 mb-2">⚙️ {getFloorName(currentFloor)} の部屋リスト・数値微調整</h2>
+            <div className="max-h-40 overflow-y-auto space-y-2 pr-1">
+              {currentFloorRooms.length === 0 ? (
+                <p className="text-xs text-slate-400 p-2">この階にはまだ部屋がありません。</p>
+              ) : (
+                currentFloorRooms.map((room) => (
+                  <div key={room.id} className="flex flex-wrap items-center gap-2 p-2 bg-slate-50 rounded-lg text-xs">
+                    <span className="font-bold w-16 truncate">{room.name}</span>
+                    <label>X(%):<input type="number" value={room.x} onChange={(e) => handleUpdateRoom(room.id, "x", Number(e.target.value))} className="w-10 p-1 border rounded bg-white ml-1" /></label>
+                    <label>Y(%):<input type="number" value={room.y} onChange={(e) => handleUpdateRoom(room.id, "y", Number(e.target.value))} className="w-10 p-1 border rounded bg-white ml-1" /></label>
+                    <label>幅(%):<input type="number" value={room.w} onChange={(e) => handleUpdateRoom(room.id, "w", Number(e.target.value))} className="w-10 p-1 border rounded bg-white ml-1" /></label>
+                    <label>高(%):<input type="number" value={room.h} onChange={(e) => handleUpdateRoom(room.id, "h", Number(e.target.value))} className="w-10 p-1 border rounded bg-white ml-1" /></label>
+                    <button onClick={(e) => handleDeleteRoom(room.id, e)} className="text-red-500 font-bold ml-auto">削除</button>
+                  </div>
+                ))
+              )}
+            </div>
           </div>
         </div>
       )}
+
+      {/* 🏢 階層管理バー */}
+      <div className="flex flex-wrap items-center gap-2 mb-3 bg-slate-100 p-2 rounded-xl">
+        <button
+          onClick={handleAddLowerFloor}
+          className="px-2 py-1 rounded-lg text-xs font-bold bg-sky-600 text-white hover:bg-sky-700 transition"
+        >
+          ⬇️ 地下を追加
+        </button>
+
+        <div className="flex items-center gap-1 bg-white p-1 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
+          {floors
+            .sort((a, b) => a - b)
+            .map((floor) => (
+              <button
+                key={floor}
+                onClick={() => setCurrentFloor(floor)}
+                className={`px-3 py-1 rounded-md text-xs font-bold transition shrink-0 ${
+                  currentFloor === floor ? "bg-slate-800 text-white shadow-sm" : "bg-transparent text-slate-500 hover:bg-slate-100"
+                }`}
+              >
+                {getFloorName(floor)}
+              </button>
+            ))}
+        </div>
+
+        <button
+          onClick={handleAddUpperFloor}
+          className="px-2 py-1 rounded-lg text-xs font-bold bg-orange-600 text-white hover:bg-orange-700 transition"
+        >
+          ⬆️ 階を追加
+        </button>
+
+        <button
+          onClick={handleDeleteCurrentFloor}
+          disabled={floors.length <= 1}
+          className={`ml-auto px-2 py-1 rounded-lg text-xs font-bold transition ${
+            floors.length <= 1 ? "bg-slate-200 text-slate-400 cursor-not-allowed" : "bg-red-100 text-red-600 hover:bg-red-200"
+          }`}
+        >
+          🗑️ この階({getFloorName(currentFloor)})を消す
+        </button>
+      </div>
+
+      {/* キャンバス画面 */}
+      <div className="w-full overflow-auto border-2 border-slate-300 bg-slate-200 rounded-2xl p-4 max-h-[75vh] shadow-inner">
+        <div 
+          ref={containerRef}
+          className="relative bg-white rounded-lg border border-slate-300 shadow transition-all duration-200 mx-auto"
+          style={{ width: `${houseSize.width}px`, height: `${houseSize.height}px` }}
+        >
+          {currentFloorRooms.map((room) => (
+            <div
+              key={room.id}
+              data-room-id={room.id}
+              onClick={(e) => handleRoomClick(room, e)}
+              onPointerDown={(e) => handlePointerDown(room, e)}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              className={`absolute border-2 rounded-lg shadow-sm flex items-center justify-center ${
+                mode === "edit"
+                  ? "bg-indigo-50 border-indigo-500/40 cursor-move select-none touch-none"
+                  : "bg-teal-50 border-teal-600/40 hover:bg-teal-100/70 cursor-crosshair"
+              }`}
+              style={{ left: `${room.x}%`, top: `${room.y}%`, width: `${room.w}%`, height: `${room.h}%` }}
+            >
+              <span className={`text-xs font-bold select-none ${mode === "edit" ? "text-indigo-800" : "text-teal-800"}`}>
+                {room.name}
+              </span>
+
+              {/* トラップの描画 */}
+              {traps
+                .filter((t) => t.roomId === room.id && t.isActive)
+                .map((trap) => (
+                  <div
+                    key={trap.id}
+                    className="absolute w-5 h-5 bg-red-500 border border-white rounded-full flex items-center justify-center text-[10px] text-white shadow handle-bounce"
+                    style={{ left: `${trap.x * 100}%`, top: `${trap.y * 100}%`, transform: "translate(-50%, -50%)" }}
+                    title={`${trap.name} (${trap.placedLocation})`}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    📍
+                  </div>
+                ))}
+            </div>
+          ))}
+        </div>
+      </div>
     </div>
   );
 }
