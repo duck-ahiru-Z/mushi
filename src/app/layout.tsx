@@ -1,3 +1,5 @@
+import { Suspense } from "react";
+import AhiruAnalytics from "./AhiruAnalytics";
 // app/layout.tsx
 import type { Metadata } from "next";
 import { Inter } from "next/font/google";
@@ -93,6 +95,7 @@ export default function RootLayout({
             `
           }}
         />
+        <Suspense fallback={null}><AhiruAnalytics /></Suspense>
       </body>
     </html>
   );
